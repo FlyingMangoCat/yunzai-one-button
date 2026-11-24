@@ -294,7 +294,9 @@ install_environment() {
                 if ! command -v pip &>/dev/null; then
                     pkg install -y python-pip 2>&1 | tee -a "$LOG_FILE" || true
                 fi
-                pip install --upgrade setuptools 2>&1 | tee -a "$LOG_FILE" || \
+                # 管道退出码取 tee 的会恒为 0, 必须用 PIPESTATUS 取 pip 的真实退出码
+                pip install --upgrade setuptools 2>&1 | tee -a "$LOG_FILE"
+                [ "${PIPESTATUS[0]}" -ne 0 ] && \
                     warn "setuptools 安装失败，sqlite3 编译可能仍报 distutils 错误"
             fi
             # 启动 Redis
@@ -599,7 +601,8 @@ install_yunzai() {
         local pnpm_major=$(pnpm --version 2>/dev/null | cut -d. -f1)
         if [ -n "$pnpm_major" ] && [ "$pnpm_major" -gt 8 ]; then
             log "检测到 pnpm v$pnpm_major（Termux 不支持 lock_shared），降级为 pnpm@8..."
-            npm install -g pnpm@8 2>&1 | tee -a "$LOG_FILE" || warn "pnpm 降级失败，将继续尝试现有版本"
+            npm install -g pnpm@8 2>&1 | tee -a "$LOG_FILE"
+            [ "${PIPESTATUS[0]}" -ne 0 ] && warn "pnpm 降级失败，将继续尝试现有版本"
         fi
     fi
     if ! command -v pnpm &>/dev/null; then
