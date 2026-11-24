@@ -699,7 +699,12 @@ console.log('已注入 pnpm.overrides: node-addon-api ^7.1.1 + sqlite3 -> @flyin
         if ! node -e "require('sqlite3')" >/dev/null 2>&1; then
             log "npm 包方式编译未通过，回退源码补丁方案..."
             patch_sqlite_sources "$YUNZAI_DIR"
-            env "${sqlite_env[@]}" rebuild_sqlite_in_dir "$YUNZAI_DIR" pnpm rebuild 2>&1 | tee -a "$LOG_FILE" || true
+            # 注意: env 是二进制程序, 调不动 shell 函数; 变量要作为 env 的参数传进 rebuild 里
+            if [ ${#sqlite_env[@]} -gt 0 ]; then
+                rebuild_sqlite_in_dir "$YUNZAI_DIR" env "${sqlite_env[@]}" pnpm rebuild 2>&1 | tee -a "$LOG_FILE" || true
+            else
+                rebuild_sqlite_in_dir "$YUNZAI_DIR" pnpm rebuild 2>&1 | tee -a "$LOG_FILE" || true
+            fi
             if ! node -e "require('sqlite3')" >/dev/null 2>&1; then
                 error "sqlite3 编译仍未通过，云崽数据库功能不可用；请把上方编译报错完整反馈"
             else
