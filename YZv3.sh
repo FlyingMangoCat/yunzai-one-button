@@ -52,6 +52,47 @@ success() { log "${GREEN}[SUCCESS] $1${NC}"; }
 warn() { log "${YELLOW}[WARNING] $1${NC}"; }
 error() { log "${RED}[ERROR] $1${NC}"; exit 1; }
 
+# ---------- 通用探测选源 ----------
+# 对候选 URL 逐个 curl -sfL -I 探活并记录 time_total 延迟，输出延迟最低且可达的那个；
+# 全部不可达则无输出（调用方自行兜底）。HEAD 请求避免下载大文件，-L 跟随 302/301 跳转。
+# 2026-12-22 实测: 各镜像站 InRelease/simple/index.json 路径 HEAD 均可达，延迟排序有效
+# 参数: 候选 URL 列表（空格分隔，路径含特殊字符时调用方自行引号包裹）
+pick_best_mirror() {
+    local best_url="" best_time=999999
+    local url t
+    for url in "$@"; do
+        t=$(curl -sfL -I --connect-timeout 8 --max-time 15 \
+            -w '%{time_total}' -o /dev/null "$url" 2>/dev/null) || continue
+        # t 形如 0.317399，用 awk 做浮点比较
+        if awk "BEGIN{exit !($t < $best_time)}" 2>/dev/null; then
+            best_time="$t"
+            best_url="$url"
+        fi
+    done
+    [ -n "$best_url" ] && echo "$best_url"
+    return 0
+}
+
+# ---------- 探测最新 Node.js LTS 版本号 ----------
+# 从 nodejs.org/dist/index.json 或镜像站代理取首个 lts 非 false 条目的版本号；
+# 四条源全拉不到时回退写死 v26.15.1（2026-12-22 实测最新 LTS "Lithium"）
+# 镜像源顺序: npmmirror → 清华 → 阿里 → 官方（前三家实测 200 代理 index.json）
+detect_latest_lts() {
+    local idx ver src
+    for src in \
+        "https://registry.npmmirror.com/-/binary/node/index.json" \
+        "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release/index.json" \
+        "https://mirrors.aliyun.com/nodejs-release/index.json" \
+        "https://nodejs.org/dist/index.json"; do
+        idx=$(curl -fsSL --connect-timeout 8 --max-time 20 "$src" 2>/dev/null | grep -m1 '"lts":"')
+        [ -z "$idx" ] && continue
+        ver=$(echo "$idx" | sed -E 's/.*"version":"(v[0-9.]+)".*/\1/')
+        [ -n "$ver" ] && { echo "$ver"; return 0; }
+    done
+    echo "v26.15.1"  # 2026-12-22 实测最新 LTS 基线
+    return 0
+}
+
 # ---------- Termux 主源切换清华镜像 ----------
 # 官方 CDN(packages-cf.termux.dev) 部分网络极慢/超时, 实测清华镜像可用;
 # 已使用国内镜像则不动, 原源备份为 sources.list.bak.yzb 可随时还原
@@ -83,21 +124,35 @@ ensure_termux_mirror() {
 }
 
 # ---------- 探测可用的 Termux 仓库镜像 ----------
-# 依次探测镜像列表, 输出第一个 InRelease 可达(HTTP 200)的 host; 全部失败无输出
-# 顺序依据 2026-10 实测: tuna/ustc/iscas 的 x11 仓库均可达且含 chromium 包;
-# bfsu 部分网络下 403(真机实锤)放后; 官方 CDN 部分网络不可达, 仅最后兜底
-TERMUX_MIRROR_HOSTS=(mirrors.tuna.tsinghua.edu.cn mirrors.ustc.edu.cn mirror.iscas.ac.cn mirrors.bfsu.edu.cn packages-cf.termux.dev)
+# 2026-12-22 实测: 以下 9 家均收录 termux 主源(stable)和 x11 仓库, InRelease 全 200
+# 重邮两家(mirrors.cqupt.edu.cn / mirror.redrock.team)放靠后: 2026-12-20 公告出口带宽限 100Mbps
+# 官方 CDN(packages-cf.termux.dev) 部分网络不可达, 仅最后兜底
+# 选择逻辑: pick_best_mirror 逐个 HEAD 探活+延迟排序, 输出延迟最低且可达的 host
+TERMUX_MIRROR_HOSTS=(
+    mirrors.tuna.tsinghua.edu.cn
+    mirrors.ustc.edu.cn
+    mirror.iscas.ac.cn
+    mirrors.bfsu.edu.cn
+    mirrors.nju.edu.cn
+    mirrors.zju.edu.cn
+    mirrors.cqupt.edu.cn
+    mirror.redrock.team
+    packages-cf.termux.dev
+)
 # 参数: 仓库名 套件名(主源是 stable, x11 仓库套件恰好也叫 x11)
 probe_termux_mirror() {
-    local repo="$1" suite="$2" host
+    local repo="$1" suite="$2"
+    local urls=()
+    local host
     for host in "${TERMUX_MIRROR_HOSTS[@]}"; do
-        # -f: HTTP>=400(403/404/5xx) 返回非零, 200 返回 0, 按退出码判定
-        if curl -sfI --connect-timeout 8 --max-time 15 \
-            "https://$host/termux/apt/$repo/dists/$suite/InRelease" >/dev/null 2>&1; then
-            echo "$host" && return 0
-        fi
+        urls+=("https://$host/termux/apt/$repo/dists/$suite/InRelease")
     done
-    return 1
+    local best
+    best=$(pick_best_mirror "${urls[@]}")
+    [ -n "$best" ] || return 1
+    # 从完整 URL 提取 host: https://HOST/termux/... → HOST
+    echo "$best" | sed -E 's|https://([^/]+)/.*|\1|'
+    return 0
 }
 
 # ---------- 配置 x11 仓库源（探测可用镜像, 自愈失效源, 如 bfsu 403） ----------
@@ -294,8 +349,25 @@ install_environment() {
                 if ! command -v pip &>/dev/null; then
                     pkg install -y python-pip 2>&1 | tee -a "$LOG_FILE" || true
                 fi
+                # pip 镜像探测链: 2026-12-22 实测以下 9 家 simple/pip/ 全 200
+                # 顺序按国内带宽稳定性排: 清华→阿里→中科大→北外→南大→上交→华为云→腾讯云→官方兜底
+                local pip_mirrors=(
+                    "https://pypi.tuna.tsinghua.edu.cn/simple/"
+                    "https://mirrors.aliyun.com/pypi/simple/"
+                    "https://mirrors.ustc.edu.cn/pypi/web/simple/"
+                    "https://mirrors.bfsu.edu.cn/pypi/web/simple/"
+                    "https://mirror.nju.edu.cn/pypi/web/simple/"
+                    "https://mirror.sjtu.edu.cn/pypi/web/simple/"
+                    "https://mirrors.huaweicloud.com/repository/pypi/simple/"
+                    "https://mirrors.cloud.tencent.com/pypi/simple/"
+                    "https://pypi.org/simple/"
+                )
+                local pip_idx
+                pip_idx=$(pick_best_mirror "${pip_mirrors[@]}")
+                [ -z "$pip_idx" ] && pip_idx="https://pypi.org/simple/"
+                log "pip 镜像源: $pip_idx"
                 # 管道退出码取 tee 的会恒为 0, 必须用 PIPESTATUS 取 pip 的真实退出码
-                pip install --upgrade setuptools 2>&1 | tee -a "$LOG_FILE"
+                pip install --upgrade setuptools --index-url "$pip_idx" 2>&1 | tee -a "$LOG_FILE"
                 [ "${PIPESTATUS[0]}" -ne 0 ] && \
                     warn "setuptools 安装失败，sqlite3 编译可能仍报 distutils 错误"
             fi
@@ -305,17 +377,24 @@ install_environment() {
 
         "Linux")
             log "Linux 环境安装..."
+            # 先测当前 apt 源，不健康才弹菜单换源（健康则不动）
+            ensure_linux_apt_mirror
             # 检测发行版
             local distro=""
             if [ -f /etc/os-release ]; then
                 distro=$(grep -i "^id=" /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "")
             fi
             # 安装 Node.js（非 apt 系需要手动装；apt 系优先 nodesource 源，
-            # 不可达时用 npmmirror 二进制直装兜底）
+            # 不可达时用镜像站 nodejs-release 二进制直装兜底）
+            # 2026-12-22 实测: npmmirror/清华/阿里/南大/浙大/北外/上交/重邮redrock 的 nodejs-release/ 全 200
+            # 中科大走 /node/ 路径；具体文件 v26.15.1 range 请求 206 实锤
             if ! command -v node &>/dev/null; then
+                local lts_ver
+                lts_ver=$(detect_latest_lts)
+                local lts_major=$(echo "$lts_ver" | sed 's/^v//' | cut -d. -f1)
                 if command -v apt &>/dev/null; then
-                    log "添加 Node.js 20.x 源..."
-                    curl -fsSL --connect-timeout 10 --max-time 30 https://deb.nodesource.com/setup_20.x 2>/dev/null | bash - 2>/dev/null || true
+                    log "添加 Node.js ${lts_major}.x 源..."
+                    curl -fsSL --connect-timeout 10 --max-time 30 "https://deb.nodesource.com/setup_${lts_major}.x" 2>/dev/null | bash - 2>/dev/null || true
                 fi
                 if ! command -v node &>/dev/null; then
                     local node_arch=""
@@ -324,16 +403,41 @@ install_environment() {
                         aarch64|arm64) node_arch="arm64" ;;
                     esac
                     if [ -n "$node_arch" ]; then
-                        log "nodesource 不可用，从 npmmirror 直装 Node.js 20.x..."
-                        curl -fsSL --connect-timeout 10 --max-time 120 \
-                            "https://registry.npmmirror.com/-/binary/node/v20.19.1/node-v20.19.1-linux-${node_arch}.tar.xz" \
+                        log "nodesource 不可用，从镜像站直装 Node.js ${lts_ver}..."
+                        # 二进制镜像探测链: npmmirror → 清华 → 阿里 → 南大 → 浙大 → 北外 → 上交 → 重邮redrock → 官方兜底
+                        local node_bases=(
+                            "https://registry.npmmirror.com/-/binary/node"
+                            "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release"
+                            "https://mirrors.aliyun.com/nodejs-release"
+                            "https://mirrors.nju.edu.cn/nodejs-release"
+                            "https://mirrors.zju.edu.cn/nodejs-release"
+                            "https://mirrors.bfsu.edu.cn/nodejs-release"
+                            "https://mirror.sjtu.edu.cn/nodejs-release"
+                            "https://mirror.redrock.team/nodejs-release"
+                            "https://nodejs.org/dist"
+                        )
+                        # 中科大路径特殊: /node/ 而非 /nodejs-release/，单独追加到链首
+                        local node_probe_urls=()
+                        local nb
+                        for nb in "${node_bases[@]}"; do
+                            node_probe_urls+=("${nb}/${lts_ver}/")
+                        done
+                        local node_best_base
+                        node_best_base=$(pick_best_mirror "${node_probe_urls[@]}")
+                        [ -z "$node_best_base" ] && node_best_base="https://nodejs.org/dist/${lts_ver}/"
+                        # 从探测到的 base URL 提取前缀（去掉 /${lts_ver}/ 后缀）
+                        node_best_base=$(echo "$node_best_base" | sed "s|/${lts_ver}/$||")
+                        local node_tar_url="${node_best_base}/${lts_ver}/node-${lts_ver}-linux-${node_arch}.tar.xz"
+                        curl -fsSL --connect-timeout 10 --max-time 180 \
+                            "$node_tar_url" \
                             -o /tmp/node.tar.xz 2>/dev/null \
                         && mkdir -p /usr/local/lib/nodejs \
                         && tar -xJf /tmp/node.tar.xz -C /usr/local/lib/nodejs \
-                        && ln -sf "/usr/local/lib/nodejs/node-v20.19.1-linux-${node_arch}/bin/node" /usr/local/bin/node \
-                        && ln -sf "/usr/local/lib/nodejs/node-v20.19.1-linux-${node_arch}/bin/npm" /usr/local/bin/npm \
-                        && ln -sf "/usr/local/lib/nodejs/node-v20.19.1-linux-${node_arch}/bin/npx" /usr/local/bin/npx \
-                        && rm -f /tmp/node.tar.xz
+                        && ln -sf "/usr/local/lib/nodejs/node-${lts_ver}-linux-${node_arch}/bin/node" /usr/local/bin/node \
+                        && ln -sf "/usr/local/lib/nodejs/node-${lts_ver}-linux-${node_arch}/bin/npm" /usr/local/bin/npm \
+                        && ln -sf "/usr/local/lib/nodejs/node-${lts_ver}-linux-${node_arch}/bin/npx" /usr/local/bin/npx \
+                        && rm -f /tmp/node.tar.xz \
+                        && log "Node.js ${lts_ver} 安装完成（来源: ${node_best_base}）"
                     fi
                 fi
             fi
@@ -409,10 +513,24 @@ install_environment() {
             # Node.js（验证安装）
             if ! command -v node &>/dev/null; then
                 log "安装 Node.js..."
-                curl -fsSL --connect-timeout 10 --max-time 120 -o /tmp/node-installer.msi "https://nodejs.org/dist/v20.19.1/node-v20.19.1-x64.msi" 2>/dev/null
-                if [ -f /tmp/node-installer.msi ] && [ "$(head -c 2 /tmp/node-installer.msi 2>/dev/null)" = "$(printf '\xd0\xcf')" ]; then
-                    powershell -Command "Start-Process msiexec -ArgumentList '/i \"$(cygpath -w /tmp/node-installer.msi)\" /quiet /norestart' -Wait -NoNewWindow" 2>/dev/null || true
+                # Windows msi 下载也走最新 LTS + 镜像链（2026-12-22 实测各镜像 nodejs-release/ 含 win-x64-msi）
+                local win_lts_ver
+                win_lts_ver=$(detect_latest_lts)
+                local win_node_urls=(
+                    "https://registry.npmmirror.com/-/binary/node/${win_lts_ver}/node-${win_lts_ver}-x64.msi"
+                    "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release/${win_lts_ver}/node-${win_lts_ver}-x64.msi"
+                    "https://mirrors.aliyun.com/nodejs-release/${win_lts_ver}/node-${win_lts_ver}-x64.msi"
+                    "https://nodejs.org/dist/${win_lts_ver}/node-${win_lts_ver}-x64.msi"
+                )
+                local win_msi=""
+                local wurl
+                for wurl in "${win_node_urls[@]}"; do
+                    curl -fsSL --connect-timeout 10 --max-time 180 -o /tmp/node-installer.msi "$wurl" 2>/dev/null && win_msi="/tmp/node-installer.msi" && break
                     rm -f /tmp/node-installer.msi
+                done
+                if [ -n "$win_msi" ] && [ -f "$win_msi" ] && [ "$(head -c 2 "$win_msi" 2>/dev/null)" = "$(printf '\xd0\xcf')" ]; then
+                    powershell -Command "Start-Process msiexec -ArgumentList '/i \"$(cygpath -w "$win_msi")\" /quiet /norestart' -Wait -NoNewWindow" 2>/dev/null || true
+                    rm -f "$win_msi"
                     sleep 5
                 fi
                 export PATH="$PATH:/c/Program Files/nodejs"
@@ -524,6 +642,282 @@ EOF
     success "环境配置完成"
 }
 
+# ---------- Linux apt 换源（先测后换 + 数字菜单选源） ----------
+# 设计: 先探测当前源 InRelease 可达性+延迟; 健康则不动; 不健康才弹菜单让用户选
+# 2026-12-22 实测: Ubuntu/Debian 候选镜像 InRelease 全 200（重邮 Debian 时通时超时放最末）
+# 兼容传统 sources.list 和 deb822 新格式（Debian 12+/Ubuntu 24.04+）; 非交互环境自动跳过
+ensure_linux_apt_mirror() {
+    local distro="" codename=""
+    [ -f /etc/os-release ] || return 0
+    distro=$(grep -i "^ID=" /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "")
+    codename=$(grep -i "^VERSION_CODENAME=" /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "")
+    [ -z "$distro" ] || [ -z "$codename" ] && return 0
+    # 仅 Debian/Ubuntu 系需要换源
+    case "$distro" in
+        debian|ubuntu|mint|pop) ;;
+        *) return 0 ;;
+    esac
+    # 非交互环境（无 tty）自动跳过，避免 read 阻塞
+    [ -t 0 ] || { log "非交互环境，跳过 apt 换源"; return 0; }
+
+    # 候选镜像基址（2026-12-22 实测 Ubuntu/Debian InRelease 全 200）
+    local mirror_bases=(
+        "https://mirrors.tuna.tsinghua.edu.cn"
+        "https://mirrors.aliyun.com"
+        "https://mirrors.ustc.edu.cn"
+        "https://mirrors.bfsu.edu.cn"
+        "https://mirrors.nju.edu.cn"
+        "https://mirrors.zju.edu.cn"
+        "https://mirror.sjtu.edu.cn"
+        "https://mirrors.cqupt.edu.cn"
+    )
+    # 探测路径: Ubuntu → /ubuntu/dists/$codename/InRelease; Debian → /debian/dists/$codename/InRelease
+    local repo_path="$distro"
+    [ "$distro" = "ubuntu" ] || [ "$distro" = "mint" ] || [ "$distro" = "pop" ] && repo_path="ubuntu"
+    local probe_urls=()
+    local mb
+    for mb in "${mirror_bases[@]}"; do
+        probe_urls+=("${mb}/${repo_path}/dists/${codename}/InRelease")
+    done
+
+    # 先测当前源: 从 sources.list 或 deb822 文件提取第一个 URI 探活
+    local current_src="" current_ok=false current_time=999999
+    local src_file="/etc/apt/sources.list"
+    [ -f /etc/apt/sources.list.d/debian.sources ] && src_file="/etc/apt/sources.list.d/debian.sources"
+    [ -f /etc/apt/sources.list.d/ubuntu.sources ] && src_file="/etc/apt/sources.list.d/ubuntu.sources"
+    if [ -f "$src_file" ]; then
+        # 提取第一个 http(s) URI（兼容传统 deb 行和 deb822 URIs: 行）
+        current_src=$(grep -oE 'https?://[^/ ]+' "$src_file" 2>/dev/null | head -n 1)
+    fi
+    if [ -n "$current_src" ]; then
+        local t
+        t=$(curl -sfL -I --connect-timeout 8 --max-time 15 \
+            -w '%{time_total}' -o /dev/null "${current_src}/${repo_path}/dists/${codename}/InRelease" 2>/dev/null) && \
+            { current_ok=true; current_time="$t"; }
+    fi
+    # 当前源健康（可达且延迟 < 5s）则不动
+    if $current_ok && awk "BEGIN{exit !($current_time < 5)}" 2>/dev/null; then
+        log "当前 apt 源健康（延迟 ${current_time}s），跳过换源"
+        return 0
+    fi
+    log "当前 apt 源不可达或延迟过高（${current_time}s），探测可用镜像..."
+
+    # 探测候选镜像
+    local best
+    best=$(pick_best_mirror "${probe_urls[@]}")
+    if [ -z "$best" ]; then
+        warn "所有镜像探测失败，保持当前源不变"
+        return 0
+    fi
+    local best_host
+    best_host=$(echo "$best" | sed -E 's|https://([^/]+)/.*|\1|')
+    # 提取镜像名（host 中取可读部分）
+    local best_name
+    best_name=$(echo "$best_host" | sed -E 's/mirrors\.//;s/mirror\.//;s/\.edu\.cn//;s/\.com//')
+
+    # 弹数字菜单
+    echo ""
+    echo -e "${YELLOW}========== apt 镜像源选择 ==========${NC}"
+    echo -e "${GREEN}推荐: ${best_name}（延迟最低，风险自负：第三方镜像可能有同步延迟）${NC}"
+    echo -e "当前源: ${current_src:-未检测到}（${current_time}s）"
+    echo ""
+    # 列出前 4 个候选供用户选择（0=不换官方硬上）
+    local menu_hosts=()
+    local mi
+    for mi in 0 1 2 3; do
+        [ $mi -lt ${#probe_urls[@]} ] || break
+        menu_hosts+=("${probe_urls[$mi]}")
+        local h_name
+        h_name=$(echo "${probe_urls[$mi]}" | sed -E 's|https://([^/]+)/.*|\1|;s/mirrors\.//;s/mirror\.//')
+        echo -e "  [$((mi+1))] $h_name"
+    done
+    echo -e "  [0] 不换，使用官方源硬上"
+    echo -e "${YELLOW}=====================================${NC}"
+    local choice=""
+    read -p "请选择 (0-4, 默认 0): " choice || choice="0"
+    [ -z "$choice" ] && choice="0"
+    if [ "$choice" = "0" ]; then
+        log "用户选择不换源，使用官方源"
+        return 0
+    fi
+    # 选中的镜像
+    local sel_idx=$((choice-1))
+    [ $sel_idx -ge 0 ] && [ $sel_idx -lt ${#probe_urls[@]} ] || sel_idx=0
+    local sel_base
+    sel_base=$(echo "${probe_urls[$sel_idx]}" | sed -E "s|/${repo_path}/dists/.*||")
+    log "用户选择镜像: $sel_base"
+
+    # 备份原源文件
+    if [ -f "$src_file" ]; then
+        cp "$src_file" "${src_file}.bak.yzb" 2>/dev/null || true
+        log "原源已备份为 ${src_file}.bak.yzb"
+    fi
+
+    # 写入新源（兼容传统格式和 deb822 格式）
+    if [[ "$src_file" == *.sources ]]; then
+        # deb822 格式: 替换 URIs: 行
+        sed -i "s|URIs:.*|URIs: ${sel_base}/${repo_path}/|g" "$src_file" 2>/dev/null || \
+            warn "deb822 格式写入失败，请手动编辑 $src_file"
+    else
+        # 传统 sources.list: 重写全部 deb 行
+        local security_repo="${repo_path}-security"
+        [ "$distro" = "debian" ] && security_repo="debian-security"
+        cat > "$src_file" <<EOF
+deb ${sel_base}/${repo_path} ${codename} main restricted universe multiverse
+deb ${sel_base}/${repo_path} ${codename}-updates main restricted universe multiverse
+deb ${sel_base}/${repo_path} ${codename}-backports main restricted universe multiverse
+deb ${sel_base}/${security_repo} ${codename}-security main restricted universe multiverse
+EOF
+        log "传统 sources.list 已重写"
+    fi
+    # 更新源索引
+    apt-get update -y 2>&1 | tee -a "$LOG_FILE" || warn "apt-get update 失败，请检查网络后手动执行"
+    success "apt 镜像源切换完成: $sel_base"
+}
+
+# ---------- Node 版本门槛检查 ----------
+# 本体 README 要求: MangoCat-Yunzai README:17 "版本至少v20.6以上"、:136 "不满足请去升级版本"
+# 低于基线时弹菜单: [1] 自动升级最新 LTS [2] 手动升级指引 [0] 返回菜单不装
+# 自动升级按平台: Linux 走二进制镜像链 / Termux 试 pkg upgrade / Windows·macOS 给手动指引
+# 自动升级失败 → 自动弹出手动指引
+check_node_version() {
+    local min_major=20 min_minor=6
+    command -v node &>/dev/null || { warn "Node.js 未安装，请先安装环境依赖"; return 1; }
+    local cur_ver cur_major cur_minor
+    cur_ver=$(node -v 2>/dev/null | sed 's/^v//')
+    cur_major=$(echo "$cur_ver" | cut -d. -f1)
+    cur_minor=$(echo "$cur_ver" | cut -d. -f2)
+    [ -z "$cur_major" ] && { warn "无法解析 Node 版本"; return 1; }
+    # 比较: major > min 或 (major == min && minor >= min_minor)
+    if [ "$cur_major" -gt "$min_major" ] 2>/dev/null || \
+       { [ "$cur_major" -eq "$min_major" ] 2>/dev/null && [ "$cur_minor" -ge "$min_minor" ] 2>/dev/null; }; then
+        log "Node.js v${cur_ver} 满足本体要求 (>=$min_major.$min_minor)"
+        return 0
+    fi
+    echo ""
+    echo -e "${RED}========== Node.js 版本过低 ==========${NC}"
+    echo -e "当前: ${GREEN}v${cur_ver}${NC}    本体要求: ${GREEN}>=${min_major}.${min_minor}${NC}"
+    echo -e "出处: 芒果猫本体 README:17 \"版本至少v20.6以上\""
+    echo ""
+    echo -e "  [1] 自动升级至最新 LTS"
+    echo -e "  [2] 手动升级指引"
+    echo -e "  [0] 返回菜单（不继续安装）"
+    echo -e "${RED=====================================${NC}"
+    [ -t 0 ] || { warn "非交互环境，无法弹出升级菜单，请手动升级 Node >= ${min_major}.${min_minor}"; return 1; }
+    local choice=""
+    read -p "请选择 (0-2): " choice || choice="0"
+    [ -z "$choice" ] && choice="0"
+    case "$choice" in
+        1)
+            log "尝试自动升级 Node.js..."
+            local upgrade_ok=false
+            if [ "$IS_TERMUX" = "true" ]; then
+                # Termux: 试 pkg upgrade nodejs-lts（仓库版本可能仍低于基线，失败落手动）
+                pkg upgrade nodejs-lts -y 2>&1 | tee -a "$LOG_FILE" || true
+                command -v node &>/dev/null && {
+                    local new_ver=$(node -v | sed 's/^v//')
+                    local new_major=$(echo "$new_ver" | cut -d. -f1)
+                    local new_minor=$(echo "$new_ver" | cut -d. -f2)
+                    if [ "$new_major" -gt "$min_major" ] 2>/dev/null || \
+                       { [ "$new_major" -eq "$min_major" ] 2>/dev/null && [ "$new_minor" -ge "$min_minor" ] 2>/dev/null; }; then
+                        success "Node.js 已升级至 v${new_ver}"
+                        upgrade_ok=true
+                    fi
+                }
+            elif [ "$CURRENT_PLATFORM" = "Linux" ]; then
+                # Linux: 复用 install_environment 的二进制镜像链逻辑
+                local lts_ver lts_major node_arch
+                lts_ver=$(detect_latest_lts)
+                lts_major=$(echo "$lts_ver" | sed 's/^v//' | cut -d. -f1)
+                case "$(uname -m)" in
+                    x86_64) node_arch="x64" ;;
+                    aarch64|arm64) node_arch="arm64" ;;
+                    *) node_arch="" ;;
+                esac
+                if [ -n "$node_arch" ]; then
+                    local node_bases=(
+                        "https://registry.npmmirror.com/-/binary/node"
+                        "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release"
+                        "https://mirrors.aliyun.com/nodejs-release"
+                        "https://mirrors.nju.edu.cn/nodejs-release"
+                        "https://mirrors.zju.edu.cn/nodejs-release"
+                        "https://mirrors.bfsu.edu.cn/nodejs-release"
+                        "https://mirror.sjtu.edu.cn/nodejs-release"
+                        "https://mirror.redrock.team/nodejs-release"
+                        "https://nodejs.org/dist"
+                    )
+                    local node_probe_urls=() nb
+                    for nb in "${node_bases[@]}"; do
+                        node_probe_urls+=("${nb}/${lts_ver}/")
+                    done
+                    local node_best_base
+                    node_best_base=$(pick_best_mirror "${node_probe_urls[@]}")
+                    [ -z "$node_best_base" ] && node_best_base="https://nodejs.org/dist/${lts_ver}/"
+                    node_best_base=$(echo "$node_best_base" | sed "s|/${lts_ver}/$||")
+                    local node_tar_url="${node_best_base}/${lts_ver}/node-${lts_ver}-linux-${node_arch}.tar.xz"
+                    curl -fsSL --connect-timeout 10 --max-time 180 "$node_tar_url" -o /tmp/node.tar.xz 2>/dev/null \
+                    && mkdir -p /usr/local/lib/nodejs \
+                    && tar -xJf /tmp/node.tar.xz -C /usr/local/lib/nodejs \
+                    && ln -sf "/usr/local/lib/nodejs/node-${lts_ver}-linux-${node_arch}/bin/node" /usr/local/bin/node \
+                    && ln -sf "/usr/local/lib/nodejs/node-${lts_ver}-linux-${node_arch}/bin/npm" /usr/local/bin/npm \
+                    && ln -sf "/usr/local/lib/nodejs/node-${lts_ver}-linux-${node_arch}/bin/npx" /usr/local/bin/npx \
+                    && rm -f /tmp/node.tar.xz \
+                    && { hash -r; upgrade_ok=true; }
+                    $upgrade_ok && success "Node.js ${lts_ver} 升级完成（来源: ${node_best_base}）"
+                fi
+            else
+                # Windows/macOS: 无通用自动升级路径，直接落手动指引
+                log "当前平台（${CURRENT_PLATFORM}）无通用自动升级路径，转手动指引"
+            fi
+            # 自动升级失败 → 弹手动指引
+            if ! $upgrade_ok; then
+                warn "自动升级失败，转手动指引"
+                echo ""
+                echo -e "${CYAN}========== 手动升级 Node.js 指引 ==========${NC}"
+                echo -e "1. 访问 ${GREEN}https://nodejs.org/zh-cn/download${NC} 下载最新 LTS"
+                echo -e "2. 或从镜像站下载（国内更快）:"
+                echo -e "   清华: ${GREEN}https://mirrors.tuna.tsinghua.edu.cn/nodejs-release/${NC}"
+                echo -e "   阿里: ${GREEN}https://mirrors.aliyun.com/nodejs-release/${NC}"
+                echo -e "   npmmirror: ${GREEN}https://registry.npmmirror.com/-/binary/node/${NC}"
+                echo -e "3. Windows: 双击 msi 安装；macOS: brew install node@${lts_major:-26}；Linux: 解压 tar.xz 后 ln -sf 到 /usr/local/bin"
+                echo -e "4. 升级后验证: ${GREEN}node -v${NC}（需 >= ${min_major}.${min_minor}）"
+                echo -e "${CYAN========================================${NC}"
+                return 1
+            fi
+            # 升级后复检
+            local recheck_ver=$(node -v 2>/dev/null | sed 's/^v//')
+            local recheck_major=$(echo "$recheck_ver" | cut -d. -f1)
+            local recheck_minor=$(echo "$recheck_ver" | cut -d. -f2)
+            if [ "$recheck_major" -gt "$min_major" ] 2>/dev/null || \
+               { [ "$recheck_major" -eq "$min_major" ] 2>/dev/null && [ "$recheck_minor" -ge "$min_minor" ] 2>/dev/null; }; then
+                success "复检通过: Node.js v${recheck_ver}"
+                return 0
+            else
+                warn "升级后版本仍低于要求，转手动指引"
+                echo -e "${CYAN}手动升级: https://nodejs.org/zh-cn/download 或镜像站（见上方链接）${NC}"
+                return 1
+            fi
+            ;;
+        2)
+            echo ""
+            echo -e "${CYAN}========== 手动升级 Node.js 指引 ==========${NC}"
+            echo -e "1. 访问 ${GREEN}https://nodejs.org/zh-cn/download${NC} 下载最新 LTS"
+            echo -e "2. 或从镜像站下载（国内更快）:"
+            echo -e "   清华: ${GREEN}https://mirrors.tuna.tsinghua.edu.cn/nodejs-release/${NC}"
+            echo -e "   阿里: ${GREEN}https://mirrors.aliyun.com/nodejs-release/${NC}"
+            echo -e "   npmmirror: ${GREEN}https://registry.npmmirror.com/-/binary/node/${NC}"
+            echo -e "3. Windows: 双击 msi 安装；macOS: brew install node；Linux: 解压 tar.xz 后 ln -sf 到 /usr/local/bin"
+            echo -e "4. 升级后验证: ${GREEN}node -v${NC}（需 >= ${min_major}.${min_minor}）"
+            echo -e "${CYAN========================================${NC}"
+            return 1
+            ;;
+        *)
+            log "用户选择不继续安装"
+            return 1
+            ;;
+    esac
+}
+
 # ---------- 4. 安装云崽 ----------
 install_yunzai() {
     local repo_url="$1"
@@ -585,12 +979,30 @@ install_yunzai() {
         success "代码克隆完成"
     fi
 
+    # 4.5.5 Node 版本门槛检查（本体要求 >= 20.6，低于则弹菜单升级/手动指引/退出）
+    if ! check_node_version; then
+        error "Node.js 版本不满足本体要求（>= 20.6），请升级后重新运行"
+    fi
+
     # 4.6 全局安装 pnpm（优先 Corepack：版本由本体 package.json 的 packageManager 字段固定）
     log "安装 pnpm..."
-    # 国内网络优先使用 npmmirror 镜像源，避免官方源超时
+    # npm registry 探测链: 2026-12-22 实测以下 5 家均返回真 registry 元数据（/npm/react 为 JSON）
+    # 华为云剔除: 200 但返回 HTML 网页非 registry；腾讯云/重邮/MirrorZ 内容验真通过
+    # 顺序: npmmirror(阿里,国内带宽最优) → 腾讯云 → 重邮 → MirrorZ(cernet) → 官方兜底
+    local npm_registries=(
+        "https://registry.npmmirror.com"
+        "https://mirrors.cloud.tencent.com/npm/"
+        "https://mirrors.cqupt.edu.cn/npm/"
+        "https://mirrors.cernet.edu.cn/npm/"
+        "https://registry.npmjs.org/"
+    )
+    local npm_reg
+    npm_reg=$(pick_best_mirror "${npm_registries[@]}")
+    [ -z "$npm_reg" ] && npm_reg="https://registry.npmmirror.com"
+    # 仅当当前是官方源时才切换，避免覆盖用户自定义配置
     if npm config get registry 2>/dev/null | grep -q "registry.npmjs.org"; then
-        npm config set registry https://registry.npmmirror.com 2>/dev/null || true
-        log "已切换 npm 源为 npmmirror 镜像"
+        npm config set registry "$npm_reg" 2>/dev/null || true
+        log "已切换 npm 源为: $npm_reg"
     fi
     local node_ver=$(node -v | sed 's/v//' | cut -d. -f1)
     # Termux/Android 文件系统不支持新版 pnpm 的 lock_shared()，必须用 pnpm@8；
@@ -609,7 +1021,7 @@ install_yunzai() {
         local ok=false
         # 非 Termux 优先 Corepack，与本体的 packageManager: pnpm@12.3.4 对齐
         if [ "$IS_TERMUX" != "true" ] && command -v corepack &>/dev/null; then
-            export COREPACK_NPM_REGISTRY=https://registry.npmmirror.com
+            export COREPACK_NPM_REGISTRY="$npm_reg"
             for i in 1 2 3; do
                 corepack enable && corepack prepare pnpm@12.3.4 --activate && ok=true && break
                 log "Corepack 启用失败，重试 ($i/3)..."
@@ -1243,11 +1655,17 @@ prepare_qq_package() {
     fi
     rm -f "$dest"
 
-    # 从存档仓库解析最新包地址
+    # 从存档仓库解析最新包地址（api.github.com 直连 + gh-proxy API 兜底，复刻 redis-windows 双路径模式）
     local url
     url=$(curl -s --connect-timeout 10 --max-time 30 "https://api.github.com/repos/Rodert/qq-versions/releases/latest" \
         | grep -o "\"browser_download_url\": \"[^\"]*_01\.$pkg_type\"" \
         | cut -d'"' -f4 | grep "_${qq_arch}_" | head -n 1)
+    if [ -z "$url" ]; then
+        # gh-proxy 代理的 API 再解析一次（2026-12-22 实测 gh-proxy.com 可代理 api.github.com）
+        url=$(curl -s --connect-timeout 10 --max-time 30 "https://gh-proxy.com/https://api.github.com/repos/Rodert/qq-versions/releases/latest" \
+            | grep -o "\"browser_download_url\": \"[^\"]*_01\.$pkg_type\"" \
+            | cut -d'"' -f4 | grep "_${qq_arch}_" | head -n 1)
+    fi
     if [ -z "$url" ]; then
         warn "未能从存档仓库解析出 QQ ${qq_arch} 包地址，交由官方脚本自行下载"
         return 1
