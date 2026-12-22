@@ -53,15 +53,23 @@ warn() { log "${YELLOW}[WARNING] $1${NC}"; }
 error() { log "${RED}[ERROR] $1${NC}"; exit 1; }
 
 # ---------- 通用探测选源 ----------
-# 对候选 URL 逐个 curl -sfL -I 探活并记录 time_total 延迟，输出延迟最低且可达的那个；
-# 全部不可达则无输出（调用方自行兜底）。HEAD 请求避免下载大文件，-L 跟随 302/301 跳转。
-# 2026-12-22 实测: 各镜像站 InRelease/simple/index.json 路径 HEAD 均可达，延迟排序有效
+# 对候选 URL 逐个 curl -sfL -o /dev/null GET 探活并记录 time_total 延迟，
+# 输出延迟最低且可达的那个；全部不可达则无输出（调用方自行兜底）。
+# 用 GET 而非 HEAD: 部分镜像站（如 MirrorZ）HEAD 返回 302 被 -f 误判失败，GET 跟跳转后稳定 200。
+# 探测端点均为小文件（InRelease/simple 索引/ping），GET 下载量可忽略。
+# 2026-12-22 实测: 各镜像站探测端点 GET 全链路可达，延迟排序有效；
+# 重邮(mirrors.cqupt.edu.cn/mirror.redrock.team)走 Gitee 托管，连续探测会触发 Gitee 频控返回 468
+# （国内用户频繁跑脚本也会撞），pick_best_mirror 遇 >=400 自动跳过已容错，
+# 候选间加 1s 间隔降低频控触发概率
 # 参数: 候选 URL 列表（空格分隔，路径含特殊字符时调用方自行引号包裹）
 pick_best_mirror() {
     local best_url="" best_time=999999
-    local url t
+    local url t first=true
     for url in "$@"; do
-        t=$(curl -sfL -I --connect-timeout 8 --max-time 15 \
+        # 候选间 1s 间隔: 重邮走 Gitee 托管，连续探测触发频控返回 468
+        $first || sleep 1
+        first=false
+        t=$(curl -sfL --connect-timeout 8 --max-time 15 \
             -w '%{time_total}' -o /dev/null "$url" 2>/dev/null) || continue
         # t 形如 0.317399，用 awk 做浮点比较
         if awk "BEGIN{exit !($t < $best_time)}" 2>/dev/null; then
