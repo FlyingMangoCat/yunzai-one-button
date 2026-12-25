@@ -810,7 +810,7 @@ check_node_version() {
     echo -e "  [1] 自动升级至最新 LTS"
     echo -e "  [2] 手动升级指引"
     echo -e "  [0] 返回菜单（不继续安装）"
-    echo -e "${RED=====================================${NC}"
+    echo -e "${RED}=====================================${NC}"
     [ -t 0 ] || { warn "非交互环境，无法弹出升级菜单，请手动升级 Node >= ${min_major}.${min_minor}"; return 1; }
     local choice=""
     read -p "请选择 (0-2): " choice || choice="0"
@@ -889,7 +889,7 @@ check_node_version() {
                 echo -e "   npmmirror: ${GREEN}https://registry.npmmirror.com/-/binary/node/${NC}"
                 echo -e "3. Windows: 双击 msi 安装；macOS: brew install node@${lts_major:-26}；Linux: 解压 tar.xz 后 ln -sf 到 /usr/local/bin"
                 echo -e "4. 升级后验证: ${GREEN}node -v${NC}（需 >= ${min_major}.${min_minor}）"
-                echo -e "${CYAN========================================${NC}"
+                echo -e "${CYAN}========================================${NC}"
                 return 1
             fi
             # 升级后复检
@@ -916,7 +916,7 @@ check_node_version() {
             echo -e "   npmmirror: ${GREEN}https://registry.npmmirror.com/-/binary/node/${NC}"
             echo -e "3. Windows: 双击 msi 安装；macOS: brew install node；Linux: 解压 tar.xz 后 ln -sf 到 /usr/local/bin"
             echo -e "4. 升级后验证: ${GREEN}node -v${NC}（需 >= ${min_major}.${min_minor}）"
-            echo -e "${CYAN========================================${NC}"
+            echo -e "${CYAN}========================================${NC}"
             return 1
             ;;
         *)
@@ -1078,7 +1078,9 @@ install_yunzai() {
     # SQLITE_TRANSIENT 已显式强转, 免去装后补丁+重编译)。
     # 两者都经 pnpm overrides 全树强制(仅 Termux 注入, 其他平台保持原版)
     if [ "$IS_TERMUX" = true ] && command -v node &>/dev/null; then
-        node -e "
+        # JS 代码含单引号，双引号内嵌会被 bash 误解析；heredoc 写临时文件再执行
+        local inject_js="$target/.inject-overrides.js"
+        cat > "$inject_js" <<'NODEEOF'
 const fs = require('fs');
 const p = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 p.pnpm = p.pnpm || {};
@@ -1088,7 +1090,9 @@ p.pnpm.overrides = Object.assign({}, p.pnpm.overrides, {
 });
 fs.writeFileSync('package.json', JSON.stringify(p, null, 2));
 console.log('已注入 pnpm.overrides: node-addon-api ^7.1.1 + sqlite3 -> @flyingmangocat/sqlite3-termux');
-" 2>&1 | tee -a "$LOG_FILE"
+NODEEOF
+        node "$inject_js" 2>&1 | tee -a "$LOG_FILE"
+        rm -f "$inject_js"
     fi
     local ok=false
     for i in 1 2 3; do
