@@ -1168,10 +1168,26 @@ console.log('已注入 pnpm.overrides: node-addon-api ^7.1.1 + sqlite3 -> @flyin
 
     cd ..
 
-    # 4.10 启动云崽
+    # 4.10 安装完成，询问是否立即启动
     echo -e "${GREEN}$version_name 安装完成！${NC}"
-    echo -e "${YELLOW}启动方式: cd $YUNZAI_DIR && node app${NC}"
-    echo -e "${YELLOW}首次启动请配置主人QQ等参数${NC}"
+    maybe_autostart
+}
+
+# ---------- 安装完成后询问是否立即启动 ----------
+maybe_autostart() {
+    local answer
+    echo -e "${CYAN}是否立即启动云崽？(y=启动 / n=稍后手动启动)${NC}"
+    read -r -p "请输入选项 [y/n]（默认 n）：" answer
+    case "$answer" in
+        [yY]|[yY][eE][sS])
+            log "用户选择: 立即启动"
+            start_yunzai
+            ;;
+        *)
+            echo -e "${YELLOW}稍后可在菜单选择「启动云崽」，或执行: cd $YUNZAI_DIR && node app${NC}"
+            echo -e "${YELLOW}首次启动请配置 QQ 号、主人 QQ 等参数${NC}"
+            ;;
+    esac
 }
 
 # ---------- 插件安装函数 ----------
