@@ -318,26 +318,29 @@ install_environment() {
                 [ "${PIPESTATUS[0]}" -ne 0 ] && warn "Chromium 安装失败，可稍后手动执行: pkg install x11-repo && pkg update && pkg install chromium"
             fi
             # 中文字体（Termux 仓库无 wqy 字体包，直接下载字体文件；缺失会导致渲染图片中文乱码）
-            # 三源依次尝试: jsDelivr → gh-proxy → GitHub raw，全部实测可用；TTF 魔数(00 01 00 00)校验
+            # 字体为 Noto Sans SC 可变 TTF（SIL OFL 开源许可，可自由再分发，替代原商业字体 SimHei）；
+            # 三源依次尝试: jsDelivr → gh-proxy → GitHub raw，全部实测可用；
+            # 魔数校验兼容 TTF(00 01 00 00) 与 OTF(4F 54 54 4F) 两种格式
             if ! fc-list 2>/dev/null | grep -qi "simhei\|wqy\|noto.*cjk"; then
                 mkdir -p "$PREFIX/share/fonts"
                 local font_urls=(
-                    "https://cdn.jsdelivr.net/gh/StellarCN/scp_zh@master/fonts/SimHei.ttf"
-                    "https://gh-proxy.com/https://raw.githubusercontent.com/StellarCN/scp_zh/master/fonts/SimHei.ttf"
-                    "https://raw.githubusercontent.com/StellarCN/scp_zh/master/fonts/SimHei.ttf"
+                    "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf"
+                    "https://gh-proxy.com/https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf"
+                    "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanssc/NotoSansSC%5Bwght%5D.ttf"
                 )
                 local font_ok=false
                 for furl in "${font_urls[@]}"; do
                     curl -fL --connect-timeout 15 --max-time 300 \
-                        -o "$PREFIX/share/fonts/SimHei.ttf" "$furl" 2>/dev/null || continue
-                    if [ "$(head -c 4 "$PREFIX/share/fonts/SimHei.ttf" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "00010000" ]; then
+                        -o "$PREFIX/share/fonts/NotoSansSC.ttf" "$furl" 2>/dev/null || continue
+                    local fmag="$(head -c 4 "$PREFIX/share/fonts/NotoSansSC.ttf" 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+                    if [ "$fmag" = "00010000" ] || [ "$fmag" = "4f54544f" ]; then
                         font_ok=true && break
                     fi
                 done
                 if $font_ok && fc-cache -f >/dev/null 2>&1; then
-                    success "中文字体 SimHei 安装完成"
+                    success "中文字体 Noto Sans SC 安装完成"
                 else
-                    rm -f "$PREFIX/share/fonts/SimHei.ttf"
+                    rm -f "$PREFIX/share/fonts/NotoSansSC.ttf"
                     warn "中文字体下载失败，渲染图片中文可能乱码，可稍后重试本项"
                 fi
             fi
@@ -466,21 +469,21 @@ install_environment() {
             elif command -v dnf &>/dev/null; then
                 pm_install="dnf install -y"
                 case "$distro" in
-                    fedora) pkgs=(nodejs git redis chromium ffmpeg python3 python3-pip) ;;
-                    rhel|centos|rocky|alma) pkgs=(nodejs git redis chromium ffmpeg python3 python3-pip) ;;
+                    fedora) pkgs=(nodejs git redis chromium ffmpeg google-noto-sans-cjk-sc-fonts python3 python3-pip) ;;
+                    rhel|centos|rocky|alma) pkgs=(nodejs git redis chromium ffmpeg google-noto-sans-cjk-sc-fonts python3 python3-pip) ;;
                 esac
             elif command -v yum &>/dev/null; then
                 pm_install="yum install -y"
-                pkgs=(nodejs git redis chromium ffmpeg python3)
+                pkgs=(nodejs git redis chromium ffmpeg google-noto-sans-cjk-sc-fonts python3)
             elif command -v pacman &>/dev/null; then
                 pm_install="pacman -S --noconfirm"
                 pkgs=(nodejs git redis chromium wqy-microhei ffmpeg python python-pip)
             elif command -v zypper &>/dev/null; then
                 pm_install="zypper install -y"
-                pkgs=(nodejs git redis chromium ffmpeg python3 python3-pip)
+                pkgs=(nodejs git redis chromium wqy-microhei-mono ffmpeg python3 python3-pip)
             elif command -v apk &>/dev/null; then
                 pm_install="apk add"
-                pkgs=(nodejs git redis chromium ffmpeg python3 py3-pip)
+                pkgs=(nodejs git redis chromium font-noto-cjk ffmpeg python3 py3-pip)
             else
                 error "不支持的 Linux 包管理器"
             fi
